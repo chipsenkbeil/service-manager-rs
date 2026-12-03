@@ -281,15 +281,10 @@ impl ServiceManager for ScServiceManager {
             )));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let line = stdout.split('\n').find(|line| {
-            line.trim_matches(['\r', ' '])
-                .to_lowercase()
-                .starts_with("state")
-        });
-        let status = match line {
-            Some(line) if line.contains("RUNNING") => crate::ServiceStatus::Running,
-            _ => crate::ServiceStatus::Stopped(None), // TODO: more statuses?
+        let status = if sc_query_is_running(&String::from_utf8_lossy(&output.stdout)) {
+            crate::ServiceStatus::Running
+        } else {
+            crate::ServiceStatus::Stopped(None) // TODO: more statuses?
         };
         Ok(status)
     }
@@ -314,4 +309,65 @@ fn sc_exe<'a>(
     }
 
     command.output()
+}
+
+/// Reports whether `sc query` output describes a running service.
+///
+/// The field labels of `sc query` are localized ("STATE" is "Состояние" on
+/// Russian Windows, "ESTADO" on Spanish), so the label cannot be matched.
+/// The value is not localized: it is always "<label> : 4  RUNNING", where 4 is
+/// `SERVICE_RUNNING`. Match that value on any line.
+fn sc_query_is_running(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        let Some((_, value)) = line.split_once(':') else {
+            return false;
+        };
+        let mut tokens = value.split_whitespace();
+        tokens.next() == Some("4") && tokens.next() == Some("RUNNING")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sc_query_is_running;
+
+    const EN_RUNNING: &str = "\r\n\
+SERVICE_NAME: svc\r\n\
+        TYPE               : 10  WIN32_OWN_PROCESS\r\n\
+        STATE              : 4  RUNNING\r\n\
+                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_PRESHUTDOWN)\r\n\
+        WIN32_EXIT_CODE    : 0  (0x0)\r\n";
+
+    // Verbatim from Windows 11 with the Russian display language.
+    const RU_RUNNING: &str = "\r\n\
+Имя_службы: svc\r\n\
+        Тип                : 10  WIN32_OWN_PROCESS\r\n\
+        Состояние          : 4  RUNNING\r\n\
+                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_PRESHUTDOWN)\r\n\
+        Код_выхода_Win32   : 0  (0x0)\r\n";
+
+    const RU_STOPPED: &str = "\r\n\
+Имя_службы: svc\r\n\
+        Тип                : 10  WIN32_OWN_PROCESS\r\n\
+        Состояние          : 1  STOPPED\r\n\
+        Код_выхода_Win32   : 1077  (0x435)\r\n";
+
+    const EN_START_PENDING: &str = "        STATE              : 2  START_PENDING\r\n";
+
+    #[test]
+    fn running_is_detected_in_english_output() {
+        assert!(sc_query_is_running(EN_RUNNING));
+    }
+
+    #[test]
+    fn running_is_detected_in_localized_output() {
+        assert!(sc_query_is_running(RU_RUNNING));
+    }
+
+    #[test]
+    fn other_states_are_not_running() {
+        assert!(!sc_query_is_running(RU_STOPPED));
+        assert!(!sc_query_is_running(EN_START_PENDING));
+        assert!(!sc_query_is_running(""));
+    }
 }
